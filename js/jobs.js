@@ -58,8 +58,13 @@
       else if (j.status === 'รออะไหล่') actions =
         '<button class="btn small warning" data-act="กำลังซ่อม">กลับมาซ่อม</button>' +
         '<button class="btn small success" data-act="close">ปิดงาน</button>';
-      else if (j.status === 'ปิดงาน') actions =
-        '<button class="btn small ghost" data-act="saveKB">บันทึกเป็นเคสตัวอย่าง</button>';
+      else if (j.status === 'ปิดงาน') {
+        actions = '<button class="btn small ghost" data-act="saveKB">บันทึกเป็นเคสตัวอย่าง</button>';
+        // Undo a close made by mistake. Admin only — the server checks the
+        // real role again (requireAdmin), this just hides the button.
+        if (Auth.myGroup() === 'admin') actions +=
+          '<button class="btn small orange" data-act="reopen">↩ ถอยงาน</button>';
+      }
     }
     // "ดูรายละเอียด" is read-only, so หัวหน้ากะ (view-only role) gets it too —
     // unlike the rest of the buttons above, it isn't gated by canWorkJobs().
@@ -260,6 +265,7 @@
         if (act === 'close') return openCloseModal(job);
         if (act === 'saveKB') return saveAsKBCase(job, btn);
         if (act === 'viewDetail') return openJobDetailModal(job);
+        if (act === 'reopen') return reopenJob(job, btn);
         return changeStatus(mt, act, btn);
       };
     });
@@ -315,6 +321,22 @@
       U.toast('ดึงข้อมูลงานซ่อมไม่สำเร็จ: ' + e.message, 'error');
       btn.disabled = false;
       btn.textContent = original;
+    }
+  }
+
+  /** Admin: put a wrongly closed job back to กำลังซ่อม. Its repair record is
+   * deleted server-side, so ask first — the technician has to close it again. */
+  async function reopenJob(job, btn) {
+    if (!confirm('ถอยงาน ' + job.mtJob + ' กลับไปเป็น "กำลังซ่อม"?\n\n' +
+        'ข้อมูลการซ่อมที่บันทึกตอนปิดงานจะถูกลบ และต้องปิดงานใหม่อีกครั้ง')) return;
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
+    try {
+      await API.call('reopenBM', { mtJob: job.mtJob });
+      U.toast('ถอยงาน ' + job.mtJob + ' กลับเป็นกำลังซ่อมแล้ว', 'success');
+      await load();
+    } catch (e) {
+      U.toast('ถอยงานไม่สำเร็จ: ' + e.message, 'error');
+      btn.disabled = false; btn.textContent = '↩ ถอยงาน';
     }
   }
 
