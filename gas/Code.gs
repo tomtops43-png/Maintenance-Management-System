@@ -284,6 +284,7 @@ function doPost(e) {
       case 'getBMJobs':      data = apiGetBMJobs(payload); break;
       case 'updateBMStatus': data = apiUpdateBMStatus(payload, user); break;
       case 'closeBM':        data = apiCloseBM(payload, user); break;
+      case 'reopenBM':       data = apiReopenBM(payload, user); break;
       case 'getPMMaster':    data = apiGetPMMaster(payload); break;
       case 'getPMDue':       data = apiGetPMDue(payload); break;
       case 'submitPM':       data = apiSubmitPM(payload, user); break;
@@ -1385,6 +1386,98 @@ function apiCloseBM(payload, user) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Admin only: undo a close made by mistake. The job goes back to กำลังซ่อม
+ * on the board and its repair record comes out of the book's live repair
+ * sheet, so ประวัติ / Dashboard / MTTR stop counting a repair that didn't
+ * happen. Closing it again later writes a fresh record with the real time.
+ *
+ * The record is removed BEFORE the request row is reset: interrupted half
+ * way, the job still reads ปิดงาน with no record, and pressing ถอยงาน again
+ * finishes the job. The other order would leave an open job that history
+ * counts as repaired.
+ *
+ * Archives are read-only (see BOOKS), so a job whose only repair record sits
+ * in one is refused rather than left half undone. The after-photo stays in
+ * Drive — deleting files isn't something a misclick should be able to do.
+ */
+function apiReopenBM(payload, user) {
+  var admin = requireAdmin(user);
+  var mtJob = String((payload || {}).mtJob || '').trim();
+  if (!mtJob) throw new Error('ไม่ระบุ MT Job No.');
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var book = bookForMTJob(mtJob);
+    var found = locateBMRow(book, mtJob);
+    if (!found) throw new Error('ไม่พบงาน ' + mtJob);
+    var reqSh = found.sheet, rowIdx = found.row;
+    var status = String(reqSh.getRange(rowIdx, BM.STATUS).getValue() || '');
+    if (status !== ST_DONE) throw new Error('งาน ' + mtJob + ' ยังไม่ได้ปิด (สถานะ: ' + (status || '-') + ')');
+
+    var removed = removeRepairRows(book.rep, mtJob);
+    if (!removed && book.repArchive && repairSheetHasJob(book.repArchive, mtJob)) {
+      throw new Error('งาน ' + mtJob + ' ถูกบันทึกไว้ในชีตเก่า (' + book.repArchive +
+        ') ซึ่งเป็นข้อมูลอ่านอย่างเดียว — ถอยงานจากระบบไม่ได้');
+    }
+
+    withSheetRetry(function () {
+      reqSh.getRange(rowIdx, BM.STATUS).setValue(ST_REPAIR);
+      reqSh.getRange(rowIdx, BM.FINISH_DT).setValue('');
+      reqSh.getRange(rowIdx, BM.DOWNTIME).setValue('');
+      reqSh.getRange(rowIdx, BM.PROGRESS).setValue(0);
+    });
+
+    Logger.log('reopenBM: ' + mtJob + ' reopened by ' + (admin.name || admin.empId) +
+      ' (' + removed + ' repair row(s) removed)');
+    return { mtJob: mtJob, status: ST_REPAIR, removedRecords: removed };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 0-based column of "MT Job No." in a repair sheet's header row, or -1.
+ * Same loose match as extractRepairRows(), which reads both sheet shapes. */
+function repairMtCol(values) {
+  var headers = (values[0] || []).map(function (h) { return String(h || '').toLowerCase().trim(); });
+  for (var i = 0; i < headers.length; i++) {
+    if (/mt[ _]?job/.test(headers[i])) return i;
+  }
+  return -1;
+}
+
+function repairSheetHasJob(sheetName, mtJob) {
+  var sh = getSheet(sheetName);
+  if (!sh) return false;
+  var values = sh.getDataRange().getValues();
+  var c = repairMtCol(values);
+  if (c < 0) return false;
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][c] || '').trim() === mtJob) return true;
+  }
+  return false;
+}
+
+/** Delete every row of one job from a repair sheet (a double-submitted close
+ * can leave two). Bottom-up, since each delete shifts the rows below it.
+ * Returns how many were removed. */
+function removeRepairRows(sheetName, mtJob) {
+  var sh = getSheet(sheetName);
+  if (!sh) return 0;
+  var values = sh.getDataRange().getValues();
+  var c = repairMtCol(values);
+  if (c < 0) return 0;
+  var removed = 0;
+  for (var r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][c] || '').trim() !== mtJob) continue;
+    var rowNo = r + 1;
+    withSheetRetry(function () { sh.deleteRow(rowNo); });
+    removed++;
+  }
+  return removed;
 }
 
 /** Find existing header columns by name (row 1), appending any that are missing. */
